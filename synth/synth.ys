@@ -1,0 +1,30 @@
+#==============================================================================
+# synth.ys -- Yosys synthesis for the threshold controller.
+#
+# Run from the project root (the directory containing rtl/ and results/):
+#   yosys -s synth/synth.ys
+# or via scripts/run_synth.sh / the FastAPI /api/synth/run endpoint.
+#
+# The script synthesizes threshold_ctrl (which instantiates threshold_ram and
+# sfifo), runs `check` and `stat`, and writes a gate-level Verilog netlist.
+# Latch audit: any unintended inferred latch survives as a $_DLATCH_* cell in
+# the netlist / stat output; the runner greps for those and for latch warnings.
+#==============================================================================
+
+# Read all synthesizable sources (the SIM-only $readmemh block is guarded by
+# `ifdef SIM, which is NOT defined here).
+read_verilog rtl/threshold_ram.v
+read_verilog rtl/sfifo.v
+read_verilog rtl/threshold_ctrl.v
+
+# Generic synthesis to Yosys internal gates + ABC mapping.
+synth -top threshold_ctrl
+
+# Design-rule checks (reports undriven bits, etc.).
+check
+
+# Statistics: cell / memory / latch counts.
+stat
+
+# Emit the synthesized netlist for structural latch inspection.
+write_verilog -noattr results/synth_netlist.v

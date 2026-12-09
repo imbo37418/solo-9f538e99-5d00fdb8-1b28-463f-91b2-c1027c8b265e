@@ -1,0 +1,12 @@
+.git
+.gitignore
+__pycache__/
+**/__pycache__/
+*.pyc
+.venv/
+venv/
+results/runs/
+results/demo/*/tb_demo.vvp
+*.vvp
+tests/
+scripts/
