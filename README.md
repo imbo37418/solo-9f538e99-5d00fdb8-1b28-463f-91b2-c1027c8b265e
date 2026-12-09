@@ -15,6 +15,16 @@
 - **FastAPI**（`/docs` Swagger）通过子进程调用 **Icarus Verilog** 跑预置阈值
   RAM 样例，返回逐拍 JSON 轨迹、握手、读值、写回执、RAM 访问与独立检查结论；
   另有 **Yosys** 综合端点做锁存器审计。
+- **后台巡检（patrol，SCEN=6）**：每路写入**首对合法上下限（整对使能且
+  lo≤hi）**后即纳入 8 路轮询巡检；阈值字在单端口 RAM 中扩 1 位偶校验
+  `{parity,{hi,lo}}`，巡检只读校验，任意阈值字单比特翻转都会在轮询到该路时
+  置起**通道级粘滞告警**（`pat_alarm[7:0]`），告警仅由该路**合法整对重写**
+  清除。巡检与常规读写共用同一 RAM 端口、固定优先级仲裁，**合计每拍最多一笔
+  阈值存储访问**；损坏原值期间的**单侧更新被拒绝**（防止 RMW 传播损坏侧），
+  整对重写同时修复数据与校验并清警。巡检场景脚本化“8 路标定 → 128 拍连续
+  读 ch0 / 更新 ch1（两端随到随收，各 ≥10 笔正确）→ 指定通道/位号/拍号的
+  单 bit 翻转（前 32 拍内，96 拍内报通道、正常通道不误报）→ 故障路单侧更新
+  被拒 → 整对重标定恢复”，API 可参数化并返回逐拍告警/读值/回执与结构化结论。
 - 提供 **Dockerfile + docker-compose.yml**（镜像内安装 bookworm 的
   `iverilog` / `yosys`，与本机实测版本一致）。
 
@@ -51,6 +61,25 @@ curl -s -X POST http://localhost:8000/api/sim/run \
   -H 'Content-Type: application/json' -d '{"scenario":"full"}' | python3 -m json.tool
 ```
 
+巡检场景（可指定翻位通道 `flip_channel`、位号 `flip_bit`、窗口内拍号
+`flip_cycle`；也接受嵌套 `fault`/`patrol` 对象与 `inspection` 等别名）：
+
+```bash
+#  canonical 验收用例：备用通道 2、第 0 位翻转、窗口第 10 拍
+curl -s -X POST http://localhost:8000/api/sim/run \
+  -H 'Content-Type: application/json' \
+  -d '{"scenario":"patrol","flip_channel":2,"flip_bit":0,"flip_cycle":10}' \
+  | python3 -c 'import sys,json; d=json.load(sys.stdin); p=d["patrol"]; \
+print("ok=",d["ok"],"latency=",p["first_alarm"]); \
+print("stream=",p["stream"]); print("flow=",p["faulty_flow"])'
+```
+
+返回的 `cycle_trace[]` 每拍新增巡检字段 `pst/pch/palm/penr/pbad/pmx/pinj`
+（逐拍告警掩码 `palm` 即“逐拍告警”），`events.read_values` /
+`events.write_receipts` 含全部读值与回执；顶层 `patrol` 给出检测时延、
+误报核查、故障路单侧拒绝回执与整对重标定回执的结构化结论。不带参数时
+默认 `ch=2,bit=0,cycle=10`（实测翻位后 **6 拍**报出 ch2，远小于 96 拍）。
+
 Compose 把 `./results` 挂载到 `/app/results`，每次运行的 `trace.jsonl`、
 `run.log`、`compile.log`、`report.json` 保存在 `results/runs/<scenario>-<时间戳>-<pid>-<uuid>/`。
 
@@ -74,7 +103,7 @@ bash scripts/run_synth.sh
 python3 -m uvicorn app.main:app --host 0.0.0.0 --port 8000
 # 浏览器打开 http://127.0.0.1:8000/docs
 
-# 5) 进程内端到端自测（真实调用 iverilog/yosys，54 项断言）
+# 5) 进程内端到端自测（真实调用 iverilog/yosys，74 项断言，含巡检参数化）
 PATH="$HOME/eda/bin:$PATH" python3 tests/test_api.py
 ```
 
@@ -90,30 +119,31 @@ python3 -I tests/check_trace.py results/demo/full/trace.jsonl full
 
 ```
 rtl/
-  threshold_ram.v      # 单端口 8x16 同步 RAM，读延迟 1 拍；SIM 下 $readmemh 预载
+  threshold_ram.v      # 单端口 8x(16+1) 同步 RAM（1 位校验位），读延迟 1 拍；SIM 下 $readmemh 预载并回填校验
   sfifo.v              # 通用同步 FIFO（读响应 / 写回执解耦，head 保持到 pop）
-  threshold_ctrl.v     # 顶层控制器：仲裁、命令队列、RMW 合并/拒绝、FSM、FIFO
+  patrol_monitor.v     # 后台巡检 FSM： enrolled 掩码、8 路轮询、偶校验比对、粘滞告警
+  threshold_ctrl.v     # 顶层控制器：仲裁、命令队列、RMW 合并/拒绝、FSM、FIFO、RAM 端口 mux、巡检集成
 sim/
-  tb_demo.v            #  cycle-accurate 自检 TB，+SCEN=0..5，输出 trace.jsonl
+  tb_demo.v            #  cycle-accurate 自检 TB，+SCEN=0..6，输出 trace.jsonl（含逐拍巡检字段）
   thresholds.hex       # 预置 8 通道阈值（16 进制，每行一个 16 位字 {hi,lo}）
 synth/synth.ys         # Yosys 脚本：read_verilog -> synth -top -> check/stat -> 网表
 app/
-  main.py              # FastAPI 路由 / OpenAPI /docs
-  sim_runner.py        # 编译并运行 Icarus，解析轨迹，落盘产物
+  main.py              # FastAPI 路由 / OpenAPI /docs（SimRequest 含 flip_* 巡检参数）
+  sim_runner.py        # 编译并运行 Icarus（透传 +PATROL_* plusarg），解析轨迹，落盘产物
   synth_runner.py      # 运行 Yosys，解析 stat/网表，做 $_DLATCH 审计
-  trace_model.py       # 独立黄金模型 + 协议性质检查（API 与 CLI 共用）
+  trace_model.py       # 独立黄金模型 + 协议/巡检性质检查（API 与 CLI 共用）
 tests/
-  check_trace.py       # 命令行轨迹检查器
-  test_api.py          # FastAPI TestClient 端到端自测
+  check_trace.py       # 命令行轨迹检查器（含 patrol，14 项巡检/协议检查）
+  test_api.py          # FastAPI TestClient 端到端自测（74 项断言，含两个巡检参数化用例）
 scripts/
   setup_local_eda.sh   # 免 root 解包 bookworm 的 iverilog/yosys/berkeley-abc
-  run_sim.sh           # 编译+运行单个场景+Python 检查
-  run_all_demo.sh      # 六个场景全跑
+  run_sim.sh           # 编译+运行单个场景+Python 检查（patrol 支持 PAT_CH/PAT_BIT/PAT_CYC 环境变量）
+  run_all_demo.sh      # 七个场景全跑
   run_synth.sh         # Yosys 综合 + 锁存器扫描
 Dockerfile  docker-compose.yml  requirements.txt  requirements-dev.txt
 results/
-  demo/<scenario>/     # 每次脚本运行的 trace/日志/check 结论（已随工程生成）
-  synth_log.txt        # 最终 Yosys 完整日志
+  demo/<scenario>/     # 每次脚本运行的 trace/日志/check 结论（已随工程生成，含 patrol/）
+  synth_log.txt        # 最终 Yosys 完整日志（0 Warning/ERROR、0 锁存）
   synth_netlist.v      # 最终综合网表（0 个 $_DLATCH_*）
   runs/                # API 每次调用的产物（.gitignore）
 ```
@@ -200,6 +230,71 @@ RAM 阵列不做复位（阈值是数据）；仿真用 `` `ifdef SIM `` 保护�
 - 校验拒绝回执内容与 RAM 保留值；
 - 校验流/压力场景的双边进展与平衡。
 
+### 3.5 后台巡检与故障处置（patrol）
+
+**动机**：分拣线只开一路（场景中持续读 ch0、更新 ch1 作为活动两端）时，
+其余 6 路是备用通道；维修员仍需知道备用通道的阈值存储是否发生位翻转。
+巡检逻辑全部在可综合 RTL 中，无锁存器（见第 5 节审计）。
+
+1. **存储与校验编码**：`threshold_ram` 仍只有一块单端口 RAM，字宽由 16
+   扩为 17：`mem[ch] = {parity[16], hi[15:8], lo[7:0]}`，
+   `parity = ^word`（偶校验位）。所有经控制器的整字写（RMW 合并结果、
+   整对标定/重标定）都由 `fg_din = {^res_word, res_word}` 重算校验位；
+   SIM 预载的 `thresholds.hex` 只有 16 位，`threshold_ram` 在
+   `` `ifdef SIM `` 下用 `INIT_PARITY=1` 回填每行校验位，使预置表与“已标定
+   且校验有效”等价（综合时不定义 SIM，该 initial 不进入网表）。
+2. **纳入巡检（enrollment）**：`patrol_monitor` 维护 `enrolled[7:0]`。
+   命令 sequencer 在 `S_MTWR` 周期产生 `repair_evt`
+   （`res_ok && cur_wlo && cur_whi`，即**合法整对**写入真正落 RAM 的那拍），
+   巡检模块据此置 `enrolled[addr]=1`。单侧更新（只改 lo 或只改 hi）不触发
+   纳入；未纳入通道在扫描指针处直接跳过，**不产生 RAM 访问**。
+3. **轮询 FSM 与端口仲裁**：巡检 FSM 为 `P_IDLE → P_RD → P_CHK`：
+   `P_IDLE` 选下一个已纳入通道（未纳入则空转推进指针）；`P_RD` 给出
+   `p_addr/p_req` 并等待 `p_grant`；`P_CHK` 用本拍 `ram_dout` 做
+   `stored_par != ^word` 比对，置位粘滞告警并推进指针。顶层用一个 mux
+   把唯一 RAM 端口分给两个主：前景 sequencer 的访问态
+   `fg_cs = (fsm==S_RD1||S_MT1||S_MTWR)` 固定优先，
+   `pat_grant = p_req && !fg_cs`；`ram_cs = fg_cs || pat_grant`，
+   `ram_addr/din` 随 `fg_cs` 选择。`fg_cs` 与 `pat_grant` 互斥，且前景
+   访问态互不相邻，因此**巡检与常规读写合计每拍最多发起一次阈值存储访问**；
+   巡检只占用前景 FSM 非访问周期，不反压、不延长常规事务（旧 6 场景周期数/
+   MON 计数与加巡检前逐拍一致：full 283、stream 220(26/27)、stress 935
+   (122/122)）。
+4. **告警语义与损坏防护**：`alarm[ch]` 为粘滞掩码，`P_CHK` 发现校验错则
+   置位；唯一清除途径是该通道的合法整对写 `repair_evt`（次态用
+   `(alarm|set_onehot) & ~clear_onehot`，清除优先，避免“修复写同拍巡检
+   读到旧坏字”的竞争把告警重新置上）。此外维护 RMW 在 `S_MT2` 对刚读回的
+   字做即时校验：若 `pat_alarm[addr]` 已置位**或**本次读校验失败，且请求是
+   **单侧**（`cur_wlo ^ cur_whi`），则 `m_ok=0`，走原有拒绝路径、不发写，
+   回执带回读到的（损坏）原对；整对请求两侧都被新值覆盖，不受损坏影响，
+   `lo<=hi` 合法即整字写回 `{新校验, 新对}` 并清警。
+5. **巡检场景脚本（`+SCEN=6`）**：先经维护口对 ch0..7 依次写回预置合法
+   整对（320A/5014/6400/0F0F/5A1E/1905/3C28/C846），每笔收接受回执并
+   核对 `pat_enrolled`；随后连续 128 拍驱动 `rd_valid=1,rd_addr=0` 与
+   `mt_valid=1,mt_addr=1`（ch1 每拍换一组恒合法整对），`rd_rready=
+   mt_ack_ready=1`（随到随收），按握手快照统计窗内交付的正确 ch0 读
+   （恒为 `320A`）与 ch1 接受回执。在窗口第 `PATROL_CYC`（0..31）拍，
+   TB 用层次化后门赋值翻转 `dut.u_ram.mem[PATROL_CH][PATROL_BIT]`
+   （位号 0..15 对应 16 位阈值字；校验位不动），并在轨迹该行置 `pinj=1`。
+   之后 TB 轮询 `pat_alarm`，自检“翻位行→首个告警行”的时延 ≤96、
+   `seen_palm` 历史掩码恰为 `1<<fch`；再 `drain` 清空双流残余事务，对故障
+   路发**单侧**更新（仅 lo=0x55）并用按通道/状态匹配的 `wait_ack_match`
+   核对拒绝回执载荷=翻位后的原词、RAM 仍为坏词、告警保持；最后发通道相关
+   合法整对 `{lo=20+ch, hi=200-ch}` 核对接受回执、RAM 新词与新校验，
+   再空跑 48 拍确认告警不复发、无其他通道告警。
+6. **API 参数与返回**：`POST /api/sim/run` 的 `SimRequest` 在原 6 场景外
+   增加 `scenario="patrol"` 与 `flip_channel(0..7)/flip_bit(0..15)/
+   flip_cycle(0..31)`（或嵌套 `fault:{channel,bit,cycle}` /
+   `patrol:{...}`；`scenario` 另接受 `inspection` 等别名）。runner 把参数
+   转成 `+PATROL_CH/+PATROL_BIT/+PATROL_CYC` plusarg；响应除原有
+   `cycle_trace/events/python_checks` 外，新增顶层 `patrol` 结构化结论
+   （窗口行范围、注入前后词、每通道首次告警/清除周期与时延、
+   `ever_alarm_mask`、双流计数、故障路单侧拒绝回执与整对重标定回执、
+   巡检活动计数）与 `patrol_tb_markers`（`PAT_*` 日志行解析）。
+   `trace_model.check_patrol` 独立于 TB 自判，从轨迹重建告警跳变、窗口
+   计数、回执序列与 RAM 模型（把后门翻位作为非写事件注入软件模型），
+   共 14 项检查。
+
 ---
 
 ## 4. 实测结果（最终 RTL，Icarus 11.0，确定性种子）
@@ -213,16 +308,27 @@ RAM 阵列不做复位（阈值是数据）；仿真用 `` `ifdef SIM `` 保护�
 | `pause` (3) | 26 | 12 / 0 | 6/6 | ch5 读响应 `1905` 保持 **16 拍**（cycle 9..24 窗口）期间 `rd_rready=0`；ch6 改 hi=0x50 完成 RMW 写 `5028` 并收到接受回执；恢复后读回仍 `1905` |
 | `stream` (4) | 220 | 3 / 0 | 7/7 | 180 拍双端持续请求：受理读 **26** / 维护 **27**，响应 26、回执 27，MON 计数全部相等，FIFO 终态 0 |
 | `stress` (5) | 935 | 4 / 0 | 6/6 | 900 拍确定性随机（随机 valid/掩码/阈值对/消费 ready）：受理读 **122** / 维护 **122**，244 个事务全部结算；RAM 读模型逐条一致；无丢失/无 X 载荷 |
+| `patrol` (6，默认参数 ch2/bit0/cyc10) | 284 | 53 / 0 | **14/14** | 8 路标定后 `enrolled=FF`；128 拍窗口 ch0 正确读交付 **15**、ch1 接受回执 **16**（均 ≥10）；ch2 字 `6400` bit0 翻为 `6401`，注入行 71 → 告警行 77（**时延 6 拍** ≤96），`ever_mask=04` 无其他通道告警；单侧 lo 更新被拒、回执载荷 `6401`、RAM 不变、告警保持；整对重标定 `C616` 接受、校验重算、行 234 清警且不复发；全程 161 次 RAM 访问（其中巡检读 82 行），mux 违例 0 |
 | `full` (0，API 默认) | 283 | **42 / 0** | **14/14** | 31 读请求=31 读响应；32 维护请求=32 回执；93 次 RAM 访问；前 5 个读值序列 `2211 3205 5014 6400 1905`；全程仅 2 次刻意拒绝；暂停窗口 cycle 51..66 保持 `1905`，cycle 67 恢复握手 |
+
+巡检参数矩阵（`+PATROL_CH/BIT/CYC` 或 API `flip_*`）在 ch∈{2..7}、
+bit∈{0,1,4,5,7,8,9,15}、cyc∈{0,1,5,10,12,20,22,25,31} 共 10+ 组
+确定性组合下全部 TB_RESULT PASS、Python 14/14：实测告警时延 **4..27 拍**
+（上限 96），`ever_alarm_mask` 恒为 `1<<fch`，故障路单侧拒绝回执携带翻位
+原词、整对重标定（`{lo=20+ch,hi=200-ch}`）后告警清除。HTTP 实测
+`ch5/bit9/cyc22`（`1905→1B05`）时延 4 拍、`ch7/bit15/cyc31`
+（`C846→4846`，重标定 `C11B`）时延 27 拍，均正确。
 
 每个场景 `run.log` 末尾的 `MON counters` 与 Python 事件计数完全对账，例如
 full：`rd_req=31 mt_req=32 rd_rsp=31 ak_rsp=32 rsp_push=31 ak_push=32
-disp_rd=31 disp_mt=32 rsp_cnt=0 ak_cnt=0`。
+disp_rd=31 disp_mt=32 rsp_cnt=0 ak_cnt=0`；patrol：
+`read_requests=20 read_values=20 mt_requests=30 receipts=30`。
 
 API 端到端自测 `tests/test_api.py`（TestClient 真实拉起 runner 子进程）：
-**54 项断言全部 PASS**，覆盖 health/版本/文件、preset、6 个场景的
-`POST /api/sim/run`、头条读值/拒绝/保持窗口、`POST /api/synth/run`
-锁存审计与 `/api/synth/last`。
+**74 项断言全部 PASS**，覆盖 health/版本/文件（含 `patrol_monitor.v`）、
+preset 与 7 个场景目录、7 个场景的 `POST /api/sim/run`、头条读值/拒绝/保持
+窗口、两个巡检参数化 HTTP/TestClient 用例（扁平 `flip_*` 与嵌套
+`fault`+别名）、`POST /api/synth/run` 锁存审计与 `/api/synth/last`。
 
 ### 自测中发现并修复的一个真实工具/ RTL 写法问题
 
@@ -243,7 +349,10 @@ RTL 语义本身正确（Yosys 综合网表无误），但为保证规定工具�
 `scripts/run_synth.sh`（或 `POST /api/synth/run`）执行 `synth/synth.ys`：
 
 ```
-read_verilog rtl/threshold_ram.v / rtl/sfifo.v / rtl/threshold_ctrl.v
+read_verilog rtl/threshold_ram.v
+read_verilog rtl/sfifo.v
+read_verilog rtl/patrol_monitor.v
+read_verilog rtl/threshold_ctrl.v
 synth -top threshold_ctrl
 check ; stat
 write_verilog -noattr results/synth_netlist.v
@@ -251,15 +360,19 @@ write_verilog -noattr results/synth_netlist.v
 
 实测（Yosys 0.23，git 7ce5011c24b，含 berkeley-abc）：
 
-- 退出码 0，日志中 **Warning/ERROR 行数为 0**；
+- 退出码 0，日志中 **Warning/ERROR 行数为 0**（重构后的纯 assign 告警次态
+  不产生 “No latch inferred” 过程提示）；
 - 网表 `results/synth_netlist.v` 中 `$_DLATCH_*` 出现次数 **0**
   （`grep -c '\$_DLATCH'` = 0）；`check`/`PROC_DLATCH` 流程正常执行但无锁存单元；
-- 顶层 `threshold_ctrl`：714 个单元，全部时序状态为触发器
+- 顶层 `threshold_ctrl`：**789 个单元**（含 `patrol_monitor`、两个 `sfifo`、
+  一个 `threshold_ram` 子模块实例），顶层自身时序状态全部为触发器
   （`$_DFFE_PP_` 24、`$_SDFFE_PP0P_` 195、`$_SDFFE_PP0N_` 24、
-  `$_SDFF_PP0_` 7 等），其余为 MUX/门；
-- `threshold_ram` 子模块 278 单元、144 个 `$_DFFE_PP_`（128 位存储 +
-  16 位输出寄存器）；两个 `sfifo` 分别 64 / 80 个存储 DFFE 加指针/计数同步复位触发器；
-- 结论：**无意外锁存器**；单端口 RAM 行为与“同步读、延迟一拍”一致。
+  `$_SDFF_PP0_` 7 等），其余为 MUX/门；新增巡检 FSM/扫描指针/
+  `enrolled[7:0]`/`alarm[7:0]` 均为 `patrol_monitor` 内的时钟触发器；
+- `threshold_ram` 子模块宽度随校验位变为 17（136 位存储 + 17 位输出寄存器）；
+  两个 `sfifo` 分别 64 / 80 个存储 DFFE 加指针/计数同步复位触发器；
+- 结论：**无意外锁存器**；单端口 RAM 行为与“同步读、延迟一拍”一致，
+  巡检与常规访问经 mux 共享同一端口。
 
 > 说明：通用综合把 8×16 RAM 映射成触发器阵列（未指定工艺/BRAM 库）。
 > 上 FPGA 时该“单端口同步写 + 同步读”模板可被推断为 Block RAM
@@ -270,22 +383,28 @@ write_verilog -noattr results/synth_netlist.v
 ## 6. FastAPI 接口与 `/docs` 调用
 
 服务启动后 `/docs` 为 Swagger UI（已实测 HTTP 200，OpenAPI 标题为
-“光电阈值分拣线控制器 · Verilog 验证服务”，`SimRequest.scenario` 枚举为
-`full/same_addr/reject/pause/stream/stress`）。
+“光电阈值分拣线控制器 · Verilog 验证服务”；`GET /api/preset` 的场景目录为
+`full/same_addr/reject/pause/stream/stress/patrol`，`SimRequest.scenario`
+为宽松字符串并接受 `inspection` 等别名，非法 `flip_*` 范围返回 422）。
 
 | 方法/路径 | 作用 |
 |---|---|
 | `GET /` | 服务元信息与端点列表 |
-| `GET /api/health` | 三个工具版本/路径、RTL/TB/hex/ys 文件是否就位 |
-| `GET /api/preset` | 预置阈值表与场景说明 |
-| `POST /api/sim/run` | 编译+运行 Icarus；返回 `ok`、`tb`（TB_RESULT/计数/日志尾）、`python_checks[]`、`events{read_requests,maintenance_requests,read_values,write_receipts,ram_accesses,final_ram,hold_window}`、`cycle_trace[]`（逐拍 38 字段）、`artifacts` |
+| `GET /api/health` | 三个工具版本/路径、RTL/TB/hex/ys 文件是否就位（含 `rtl/patrol_monitor.v`） |
+| `GET /api/preset` | 预置阈值表、7 个场景说明与巡检默认参数 |
+| `POST /api/sim/run` | 编译+运行 Icarus；返回 `ok`、`tb`（TB_RESULT/计数/日志尾）、`python_checks[]`、`events{read_requests,maintenance_requests,read_values,write_receipts,ram_accesses,final_ram,hold_window}`、`patrol`（巡检结构化结论，仅 patrol）、`patrol_tb_markers`、`cycle_trace[]`（逐拍 45 字段）、`artifacts`。巡检请求体支持 `scenario:"patrol"` 加 `flip_channel/flip_bit/flip_cycle` 或 `fault`/`patrol` 嵌套对象 |
 | `POST /api/synth/run` | 运行 Yosys；返回 `latch_audit`（`latch_cell_instances=0`）、`statistics`、日志/网表路径 |
 | `GET /api/synth/last` | 最近一次综合报告（进程内缓存） |
 
 `cycle_trace` 每行字段即逐拍快照：`c,t,rst,rv,rr,ra`（读请求）、
 `rrv,rrr,rdd,rlo,rhi`（读响应）、`mv,mr,ma,ml,mh,mwl,mwh`（维护请求）、
-`akv,akr,akok,aka,akl,akh`（回执）、`rcs,rwe,rad,rdin,rdout`（RAM 端口）、
-`fsm,qc,rspf,akf`（内部状态）、`rd_hs,mt_hs,rd_pop,ak_pop`（握手标志）。
+`akv,akr,akok,aka,akl,akh`（回执）、`rcs,rwe,rad,rdin,rdout`（RAM 端口；
+`rdin/rdout` 为含校验位的 17 位原始值，低 16 位为阈值字）、
+`fsm,qc,rspf,akf`（内部状态）、`rd_hs,mt_hs,rd_pop,ak_pop`（握手标志），
+以及巡检字段 `pst`（巡检 FSM 状态 0/1/2）、`pch`（当前扫描通道）、
+`palm`（8 位粘滞告警掩码，**逐拍告警**）、`penr`（已纳入巡检掩码）、
+`pbad`（本拍校验失败组合标志）、`pmx`（本拍 RAM 端口由巡检持有）、
+`pinj`（后门翻位注入所在拍）。
 Verilog 仿真中未初始化的 X 在 JSON 里被兼容地转为 `null`（仅出现在空 FIFO
 的无效数据行，握手载荷检查要求非空）。
 
@@ -313,6 +432,14 @@ Verilog 仿真中未初始化的 X 在 JSON 里被兼容地转为 `null`（仅�
    `yosys 0.23`；Docker 镜像同样基于 `python:3.11-slim-bookworm` 从官方源
    安装这两个包。若升级 Icarus 到 12/13，建议回归 `scripts/run_all_demo.sh`
    （本次发现的内联回绕索引问题在新版本可能已修，但具名索引写法对所有版本安全）。
+7. **巡检校验强度**：当前为每字 1 位偶校验，完整覆盖任务规定的“阈值字
+   单比特翻转”故障模型（任意 0..15 位翻转均在一轮扫描内检出，实测时延
+   4..27 拍）；偶校验对偶数位同时翻转不可检出，也不纠正错误（只告警并
+   要求整对重写）。若现场需要更强保护，可把 `patrol_monitor` 的比对换成
+   CRC/Hamming 并相应加宽 RAM（仲裁 mux 与粘滞告警/修复语义不变）。
+   巡检周期为 8 路轮询、无独立定时器；最坏检出时延随前台流量占用少量
+   非访问周期而变化，但本设计中前景访问态每事务仅 1~2 拍且不连续，
+   128 拍窗口实测余量充足（上限 96 拍）。
 
 ---
 
@@ -320,11 +447,17 @@ Verilog 仿真中未初始化的 X 在 JSON 里被兼容地转为 `null`（仅�
 
 ```bash
 export PATH="$HOME/eda/bin:$PATH"          # 仅免 root 本地安装时需要
-bash scripts/run_all_demo.sh               # 6 场景 × (Icarus + Python 检查)
+bash scripts/setup_local_eda.sh             # 免 root 安装 iverilog/yosys 到 ~/eda
+bash scripts/run_all_demo.sh               # 7 场景（含 patrol）× (Icarus + Python 检查)
+bash scripts/run_sim.sh patrol             # 只跑巡检（可用 PAT_CH/PAT_BIT/PAT_CYC 覆盖）
+PAT_CH=7 PAT_BIT=15 PAT_CYC=31 bash scripts/run_sim.sh patrol
 bash scripts/run_synth.sh                   # Yosys + 0 锁存审计
-python3 tests/test_api.py                   # FastAPI 全端点自测（54 断言）
+python3 tests/test_api.py                   # FastAPI 全端点自测（74 断言，需 fastapi/httpx）
 python3 -m uvicorn app.main:app --host 0.0.0.0 --port 8000   # 然后访问 /docs
+curl -s -X POST localhost:8000/api/sim/run -H 'Content-Type: application/json' \
+  -d '{"scenario":"patrol","flip_channel":2,"flip_bit":0,"flip_cycle":10}'
 # 或：docker compose up --build
 ```
 
-工程为单个 git 仓库（分支 `main`），本次改动均在工作区，未自动提交。
+工程为单个 git 仓库（分支 `main`，初始归档提交 `d3412f8`）；本次巡检功能的
+全部改动均在工作区，未自动提交。

@@ -28,6 +28,14 @@ _last_result: dict[str, Any] | None = None
 _CELL_RE = re.compile(r"^\s+(\$_[A-Za-z0-9_]+)\s+(\d+)\s*$")
 _TOTAL_CELLS_RE = re.compile(r"Number of cells:\s+(\d+)")
 _DLATCH_RE = re.compile(r"\$_DLATCH_[PN]\w*")
+# Yosys PROC_DLATCH prints informational "No latch inferred for signal ..."
+# notes for combinational processes; those are GOOD news and must not be
+# counted as latch warnings.  Real problems surface as Warning/ERROR lines
+# and/or $_DLATCH_* cells in the netlist (the structural audit below).
+_BENIGN_LATCH_NOTE_RE = re.compile(
+    r"no latch inferred|proc_dlatch|executing proc_dlatch|latch audit", re.IGNORECASE
+)
+_LATCH_WARNING_RE = re.compile(r"warning|error|inferred", re.IGNORECASE)
 
 
 def parse_stat_cells(log_text: str) -> dict[str, Any]:
@@ -82,8 +90,8 @@ def run_synthesis(timeout: int = 300) -> dict[str, Any]:
         latch_warnings = [
             ln.strip() for ln in log_text.splitlines()
             if re.search(r"latch", ln, re.IGNORECASE)
-            and "PROC_DLATCH pass" not in ln
-            and "Executing PROC_DLATCH" not in ln
+            and not _BENIGN_LATCH_NOTE_RE.search(ln)
+            and _LATCH_WARNING_RE.search(ln)
         ]
         warnings = [ln.strip() for ln in log_text.splitlines()
                     if re.search(r"Warning|ERROR", ln) and "Suppressed" not in ln]

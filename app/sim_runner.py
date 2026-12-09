@@ -17,12 +17,20 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .trace_model import SCENARIOS, analyze, all_passed, load_trace
+from .trace_model import (
+    DEFAULT_PATROL_CFG,
+    SCENARIOS,
+    analyze,
+    all_passed,
+    load_trace,
+    normalize_scenario,
+)
 
 PROJECT_ROOT = Path(os.environ.get("THRESH_PROJECT_ROOT", Path(__file__).resolve().parents[1]))
 RTL_FILES = [
     PROJECT_ROOT / "rtl" / "threshold_ram.v",
     PROJECT_ROOT / "rtl" / "sfifo.v",
+    PROJECT_ROOT / "rtl" / "patrol_monitor.v",
     PROJECT_ROOT / "rtl" / "threshold_ctrl.v",
 ]
 TB_FILE = PROJECT_ROOT / "sim" / "tb_demo.v"
@@ -59,10 +67,34 @@ def _tail(text: str, n: int = 40) -> list[str]:
     return text.strip().splitlines()[-n:] if text.strip() else []
 
 
+def parse_patrol_markers(run_log: str) -> list[dict[str, Any]]:
+    """Extract the machine-readable PAT_* marker lines the patrol TB prints."""
+    markers: list[dict[str, Any]] = []
+    for ln in run_log.splitlines():
+        if not ln.startswith("PAT_"):
+            continue
+        parts = ln.split()
+        tag = parts[0]
+        fields: dict[str, Any] = {"tag": tag}
+        for tok in parts[1:]:
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                try:
+                    fields[k] = int(v)
+                except ValueError:
+                    fields[k] = v
+        markers.append(fields)
+    return markers
+
+
 def run_simulation(scenario: str = "full", timeout: int = 180,
-                   persist: bool = True) -> dict[str, Any]:
-    scenario = scenario if scenario in SCENARIOS else "full"
+                   persist: bool = True,
+                   patrol: dict[str, int] | None = None) -> dict[str, Any]:
+    scenario = normalize_scenario(scenario)
     scen_id = SCENARIOS[scenario]
+    patrol_cfg = {**DEFAULT_PATROL_CFG, **(patrol or {})}
+    if scenario != "patrol":
+        patrol_cfg = None
 
     iverilog = find_tool("iverilog", "IVERILOG")
     vvp = find_tool("vvp", "VVP")
@@ -105,6 +137,12 @@ def run_simulation(scenario: str = "full", timeout: int = 180,
         }
 
     sim_cmd = [vvp, str(vvp_out), f"+SCEN={scen_id}"]
+    if scenario == "patrol":
+        sim_cmd += [
+            f"+PATROL_CH={int(patrol_cfg['channel'])}",
+            f"+PATROL_BIT={int(patrol_cfg['bit'])}",
+            f"+PATROL_CYC={int(patrol_cfg['cycle'])}",
+        ]
     sim = subprocess.run(sim_cmd, cwd=work, capture_output=True, text=True, timeout=timeout)
     elapsed = time.monotonic() - t0
     run_log = sim.stdout + sim.stderr
@@ -122,7 +160,8 @@ def run_simulation(scenario: str = "full", timeout: int = 180,
     tb_passes = sum(1 for ln in run_log.splitlines() if "TB_CHECK PASS" in ln)
     tb_fails = sum(1 for ln in run_log.splitlines() if "TB_CHECK FAIL" in ln)
 
-    analysis = analyze(trace_rows, scenario) if trace_rows else None
+    patrol_markers = parse_patrol_markers(run_log) if scenario == "patrol" else []
+    analysis = analyze(trace_rows, scenario, patrol_cfg=patrol_cfg) if trace_rows else None
     py_ok = all_passed(analysis) if analysis else False
 
     report = {
@@ -151,6 +190,12 @@ def run_simulation(scenario: str = "full", timeout: int = 180,
             ],
             "hold_window": analysis.hold_window if analysis else None,
         },
+        # Structured patrol verdict; the per-cycle alarm mask / scan state is
+        # in every cycle_trace row (palm/penr/pst/pch/pbad/pmx/pinj), and the
+        # actual read values / receipts are in events above.
+        "patrol": (analysis.patrol if analysis and analysis.patrol else None),
+        "patrol_request": patrol_cfg,
+        "patrol_tb_markers": patrol_markers,
         "cycle_trace": trace_rows,
         "cycle_count": len(trace_rows),
         "artifacts": {

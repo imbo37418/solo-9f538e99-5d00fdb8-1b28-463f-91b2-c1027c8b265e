@@ -87,7 +87,15 @@ module threshold_ctrl #(
 
     // ---- debug / observability -------------------------------------------
     output wire [2:0]         dbg_state,
-    output wire [3:0]         dbg_qcount
+    output wire [3:0]         dbg_qcount,
+
+    // ---- background patrol status ----------------------------------------
+    // pat_alarm[ch]   : sticky integrity alarm for channel ch (parity check
+    //                   failed; cleared only by a legal full-pair rewrite)
+    // pat_enrolled[ch]: channel ch has completed its first legal full pair
+    //                   write and is now covered by the background scan
+    output wire [7:0]         pat_alarm,
+    output wire [7:0]         pat_enrolled
 );
 
     //--------------------------------------------------------------------------
@@ -228,19 +236,76 @@ module threshold_ctrl #(
     end
 
     //--------------------------------------------------------------------------
-    // Single-port threshold RAM
+    // Single-port threshold RAM, widened by one integrity-parity bit per word.
+    //
+    //   ram word [DATA_W]      = parity = ^threshold_word
+    //   ram word [DATA_W-1:0]  = {upper[15:8], lower[7:0]}
+    //
+    // The foreground sequencer and the background patrol share this ONE port
+    // through the mux below; at most one access is initiated per cycle.
     //--------------------------------------------------------------------------
-    wire [DATA_W-1:0] ram_dout;
-    wire ram_cs  = (fsm == S_RD1) || (fsm == S_MT1) || (fsm == S_MTWR);
-    wire ram_we  = (fsm == S_MTWR);
-    wire [ADDR_W-1:0] ram_addr = cur_addr;
-    wire [DATA_W-1:0] ram_din  = {res_hi, res_lo};
+    localparam integer RAM_W = DATA_W + 1;
+    wire [DATA_W-1:0] res_word = {res_hi, res_lo};
+    wire [RAM_W-1:0]  ram_dout;          // {stored parity, threshold word}
+    wire [RAM_W-1:0]  fg_din    = {^res_word, res_word};
+
+    // Foreground command-sequencer access request (access states are each one
+    // cycle long and are never adjacent to another access state).
+    wire              fg_cs   = (fsm == S_RD1) || (fsm == S_MT1) || (fsm == S_MTWR);
+    wire              fg_we   = (fsm == S_MTWR);
+    wire [ADDR_W-1:0] fg_addr = cur_addr;
+
+    //--------------------------------------------------------------------------
+    // Background patrol scanner (round-robin parity checks of enrolled ch).
+    //--------------------------------------------------------------------------
+    wire              pat_req;
+    wire [ADDR_W-1:0] pat_addr;
+    wire [2:0]        pat_state;
+    wire [ADDR_W-1:0] pat_ch;
+    wire              pat_bad;
+    // A legal full-pair write lands in S_MTWR: res_ok is the validated merge
+    // and both enables being set means both limits come from the request.
+    wire              repair_evt = (fsm == S_MTWR) && res_ok && cur_wlo && cur_whi;
+    // Foreground traffic has fixed priority for the shared RAM port; the
+    // patrol is granted only in cycles the sequencer is not accessing it.
+    wire              pat_grant = pat_req && !fg_cs;
+
+    patrol_monitor #(
+        .ADDR_W (ADDR_W),
+        .DATA_W (DATA_W),
+        .CH_N   (8)
+    ) u_patrol (
+        .clk        (clk),
+        .rst        (rst),
+        .repair_evt (repair_evt),
+        .repair_ch  (cur_addr),
+        .ram_dout   (ram_dout),
+        .p_req      (pat_req),
+        .p_addr     (pat_addr),
+        .p_grant    (pat_grant),
+        .enrolled   (pat_enrolled),
+        .alarm      (pat_alarm),
+        .dbg_state  (pat_state),
+        .dbg_ch     (pat_ch),
+        .dbg_bad    (pat_bad)
+    );
+
+    //--------------------------------------------------------------------------
+    // Shared single-port mux.  fg_cs and pat_grant are mutually exclusive by
+    // construction (pat_grant includes !fg_cs), so ram_cs is at most one
+    // access and the single RAM never sees two requests in a cycle.
+    //--------------------------------------------------------------------------
+    wire [ADDR_W-1:0] ram_addr = fg_cs ? fg_addr : pat_addr;
+    wire [RAM_W-1:0]  ram_din  = fg_cs ? fg_din : {RAM_W{1'b0}};
+    wire              ram_cs   = fg_cs || pat_grant;
+    wire              ram_we   = fg_we;        // patrol is read-only
 
     threshold_ram #(
-        .ADDR_W   (ADDR_W),
-        .DATA_W   (DATA_W),
-        .DEPTH    (8),
-        .INIT_FILE(INIT_FILE)
+        .ADDR_W     (ADDR_W),
+        .DATA_W     (RAM_W),
+        .DEPTH      (8),
+        .INIT_FILE  (INIT_FILE),
+        .INIT_PARITY(1)
     ) u_ram (
         .clk (clk),
         .cs  (ram_cs),
@@ -252,12 +317,26 @@ module threshold_ctrl #(
 
     //--------------------------------------------------------------------------
     // Merge / validation (combinational view of the RAM read data in S_MT2)
+    //
+    // The widened RAM read is {parity, word}.  Besides the usual lo <= hi
+    // legality check, a maintenance RMW that changes only ONE side must not
+    // merge against a corrupted original: if the channel is already in the
+    // sticky patrol alarm mask OR the parity of the word just read is bad, a
+    // single-sided request is rejected (no write) and the retained original
+    // pair is returned.  A both-sides (full pair) request overrides the
+    // damaged word completely and is the legal repair path.
     //--------------------------------------------------------------------------
     wire [7:0] old_lo = ram_dout[7:0];
     wire [7:0] old_hi = ram_dout[DATA_W-1:8];
+    wire       rmw_parity_bad =
+        (ram_dout[DATA_W] != (^ram_dout[DATA_W-1:0]));
     wire [7:0] m_lo   = cur_wlo ? cur_lo : old_lo;
     wire [7:0] m_hi   = cur_whi ? cur_hi : old_hi;
-    wire       m_ok   = (m_lo <= m_hi);   // unsigned comparison
+    wire       m_pair_legal = (m_lo <= m_hi);   // unsigned comparison
+    wire       single_side_req = cur_wlo ^ cur_whi; // exactly one enable
+    wire       corrupt_original = pat_alarm[cur_addr] || rmw_parity_bad;
+    wire       patrol_guard_reject = single_side_req && corrupt_original;
+    wire       m_ok   = m_pair_legal && !patrol_guard_reject;
 
     //--------------------------------------------------------------------------
     // Read-response FIFO: decouples RAM service from sampler handshake timing.
@@ -272,7 +351,7 @@ module threshold_ctrl #(
         .clk  (clk),
         .rst  (rst),
         .push (rsp_push),
-        .din  (ram_dout),
+        .din  (ram_dout[DATA_W-1:0]),   // strip the integrity parity bit
         .pop  (rd_rvalid & rd_rready),
         .dout (rd_rdata),
         .empty(rsp_empty),

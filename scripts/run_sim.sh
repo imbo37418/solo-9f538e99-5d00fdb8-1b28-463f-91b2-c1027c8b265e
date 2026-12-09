@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run one Verilog demo scenario with Icarus and the Python trace checker.
-# Usage: scripts/run_sim.sh [full|same_addr|reject|pause|stream|stress]
+# Usage: scripts/run_sim.sh [full|same_addr|reject|pause|stream|stress|patrol]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -12,6 +12,7 @@ case "$SCEN" in
   pause) ID=3 ;;
   stream) ID=4 ;;
   stress) ID=5 ;;
+  patrol) ID=6 ;;
   *) echo "unknown scenario: $SCEN"; exit 2 ;;
 esac
 
@@ -31,16 +32,30 @@ iverilog -g2012 -DSIM -Wall \
   -o "$OUT/tb_demo.vvp" \
   "$ROOT/rtl/threshold_ram.v" \
   "$ROOT/rtl/sfifo.v" \
+  "$ROOT/rtl/patrol_monitor.v" \
   "$ROOT/rtl/threshold_ctrl.v" \
   "$ROOT/sim/tb_demo.v"
 
 echo "[run_sim] running vvp ..."
-( cd "$OUT" && vvp tb_demo.vvp +SCEN="$ID" > run.log 2>&1 )
+# Patrol fault parameters default to the canonical acceptance case
+# (backup channel 2, bit 0, window cycle 10); override via env if needed:
+#   PAT_CH=7 PAT_BIT=15 PAT_CYC=31 scripts/run_sim.sh patrol
+PAT_PLUS=""
+if [ "$SCEN" = "patrol" ]; then
+  PAT_CH="${PAT_CH:-2}"; PAT_BIT="${PAT_BIT:-0}"; PAT_CYC="${PAT_CYC:-10}"
+  PAT_PLUS="+PATROL_CH=$PAT_CH +PATROL_BIT=$PAT_BIT +PATROL_CYC=$PAT_CYC"
+fi
+( cd "$OUT" && vvp tb_demo.vvp +SCEN="$ID" $PAT_PLUS > run.log 2>&1 )
 
 grep -E 'TB_RESULT|STREAM accepted' "$OUT/run.log" || true
 
 echo "[run_sim] independent Python checks ..."
-python3 -I "$ROOT/tests/check_trace.py" "$OUT/trace.jsonl" "$SCEN" | tee "$OUT/check.txt"
+CHECK_ARGS=("$OUT/trace.jsonl" "$SCEN")
+if [ "$SCEN" = "patrol" ]; then
+  # Keep the independent checker aligned with the plusargs actually simulated.
+  CHECK_ARGS+=("$PAT_CH" "$PAT_BIT" "$PAT_CYC")
+fi
+python3 -I "$ROOT/tests/check_trace.py" "${CHECK_ARGS[@]}" | tee "$OUT/check.txt"
 
 grep -q 'TB_RESULT PASS' "$OUT/run.log"
 grep -q 'TRACE_CHECK RESULT PASS' "$OUT/check.txt"

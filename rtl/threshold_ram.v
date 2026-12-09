@@ -23,7 +23,12 @@ module threshold_ram #(
     parameter integer ADDR_W   = 3,
     parameter integer DATA_W   = 16,
     parameter integer DEPTH    = 8,
-    parameter         INIT_FILE = ""
+    parameter         INIT_FILE = "",
+    // When 1 (and SIM preload is used), the MSB of each loaded word is
+    // back-filled with the even parity of its lower DATA_W-1 bits.  The
+    // threshold controller widens every entry by one integrity-parity bit
+    // while the hex asset only carries the plain 16-bit {hi,lo} word.
+    parameter integer INIT_PARITY = 0
 ) (
     input  wire               clk,
     input  wire               cs,     // chip/access enable
@@ -38,8 +43,13 @@ module threshold_ram #(
     // Simulation-only preload of the preset threshold table.
 `ifdef SIM
     initial begin : init_ram
+        integer i;
         if (INIT_FILE != "") begin
             $readmemh(INIT_FILE, mem);
+            if (INIT_PARITY && (DATA_W >= 17)) begin
+                for (i = 0; i < DEPTH; i = i + 1)
+                    mem[i][DATA_W-1] = ^mem[i][DATA_W-2:0];
+            end
         end
     end
 `endif

@@ -12,9 +12,15 @@
 //   3 = pause     : read response parked (rready=0) while maintenance updates
 //   4 = stream    : continuous both-side request traffic, progress + drain
 //   5 = stress    : deterministic randomized traffic + random back-pressure
+//   6 = patrol    : 8-channel calibration + 128-cycle ch0 read / ch1 update
+//                   stream + parameterized single-bit storage fault
+//                   (+PATROL_CH=2 +PATROL_BIT=0 +PATROL_CYC=10) + guard
+//                   reject of the faulty channel's single-side update and
+//                   full-pair recalibration / alarm clear
 //
 // The preset table is loaded by threshold_ram from ./thresholds.hex (copied
-// into the simulation working directory by the runner).
+// into the simulation working directory by the runner); the RAM's extra
+// integrity-parity bit is back-filled from the 16-bit hex words under SIM.
 //==============================================================================
 `timescale 1ns / 1ps
 
@@ -57,6 +63,10 @@ module tb_demo;
     wire [7:0]  mt_ack_hi;
     reg         mt_ack_ready;
 
+    // Background patrol status from the DUT.
+    wire [7:0]  pat_alarm;
+    wire [7:0]  pat_enrolled;
+
     threshold_ctrl #(
         .ADDR_W(3),
         .DATA_W(16),
@@ -84,7 +94,9 @@ module tb_demo;
         .mt_ack_hi     (mt_ack_hi),
         .mt_ack_ready  (mt_ack_ready),
         .dbg_state     (),
-        .dbg_qcount    ()
+        .dbg_qcount    (),
+        .pat_alarm     (pat_alarm),
+        .pat_enrolled  (pat_enrolled)
     );
 
     //--------------------------------------------------------------------------
@@ -131,13 +143,24 @@ module tb_demo;
     reg [2:0]  cap_aka    = 3'd0;
     reg [7:0]  cap_akl    = 8'd0;
     reg [7:0]  cap_akh    = 8'd0;
+    reg [7:0]  cap_palm   = 8'd0;   // patrol alarm mask at the logged cycle
+    integer    cap_row_c  = 0;      // trace cycle number of the current tick
+    reg        pat_inj_mark = 1'b0;  // set on the single tick that injects a flip
+
+    // History of every patrol alarm bit ever raised (sticky OR), used by the
+    // patrol scenario to prove only the injected channel ever alarms.
+    reg [7:0]  seen_palm  = 8'd0;
+    always @(posedge clk) begin
+        if (!rst)
+            seen_palm <= seen_palm | pat_alarm;
+    end
 
     // Write one JSONL row for the cycle snapshot taken at negedge+1 (the levels
     // that the upcoming posedge uses for handshakes / RAM sampling).
     task automatic log_row;
         begin
             $fwrite(trace_fd,
-                "{\"c\":%0d,\"t\":%0d,\"rst\":%b,\"rv\":%b,\"rr\":%b,\"ra\":%0d,\"rrv\":%b,\"rrr\":%b,\"rdd\":%0d,\"rlo\":%0d,\"rhi\":%0d,\"mv\":%b,\"mr\":%b,\"ma\":%0d,\"ml\":%0d,\"mh\":%0d,\"mwl\":%b,\"mwh\":%b,\"akv\":%b,\"akr\":%b,\"akok\":%b,\"aka\":%0d,\"akl\":%0d,\"akh\":%0d,\"rcs\":%b,\"rwe\":%b,\"rad\":%0d,\"rdin\":%0d,\"rdout\":%0d,\"fsm\":%0d,\"qc\":%0d,\"rspf\":%b,\"akf\":%b,\"rd_hs\":%b,\"mt_hs\":%b,\"rd_pop\":%b,\"ak_pop\":%b}\n",
+                "{\"c\":%0d,\"t\":%0d,\"rst\":%b,\"rv\":%b,\"rr\":%b,\"ra\":%0d,\"rrv\":%b,\"rrr\":%b,\"rdd\":%0d,\"rlo\":%0d,\"rhi\":%0d,\"mv\":%b,\"mr\":%b,\"ma\":%0d,\"ml\":%0d,\"mh\":%0d,\"mwl\":%b,\"mwh\":%b,\"akv\":%b,\"akr\":%b,\"akok\":%b,\"aka\":%0d,\"akl\":%0d,\"akh\":%0d,\"rcs\":%b,\"rwe\":%b,\"rad\":%0d,\"rdin\":%0d,\"rdout\":%0d,\"fsm\":%0d,\"qc\":%0d,\"rspf\":%b,\"akf\":%b,\"rd_hs\":%b,\"mt_hs\":%b,\"rd_pop\":%b,\"ak_pop\":%b,\"pst\":%0d,\"pch\":%0d,\"palm\":%0d,\"penr\":%0d,\"pbad\":%b,\"pmx\":%b,\"pinj\":%b}\n",
                 cyc, $time, rst,
                 rd_valid, rd_ready, rd_addr,
                 rd_rvalid, rd_rready, rd_rdata, rd_rdata[7:0], rd_rdata[15:8],
@@ -146,7 +169,10 @@ module tb_demo;
                 dut.ram_cs, dut.ram_we, dut.ram_addr, dut.ram_din, dut.ram_dout,
                 dut.fsm, dut.q_cnt, dut.rsp_full, dut.ak_full,
                 (rd_valid & rd_ready), (mt_valid & mt_ready),
-                (rd_rvalid & rd_rready), (mt_ack & mt_ack_ready));
+                (rd_rvalid & rd_rready), (mt_ack & mt_ack_ready),
+                dut.u_patrol.dbg_state, dut.u_patrol.dbg_ch,
+                pat_alarm, pat_enrolled, dut.u_patrol.dbg_bad,
+                dut.pat_grant, pat_inj_mark);
         end
     endtask
 
@@ -167,6 +193,8 @@ module tb_demo;
             cap_aka    = mt_ack_addr;
             cap_akl    = mt_ack_lo;
             cap_akh    = mt_ack_hi;
+            cap_palm   = pat_alarm;
+            cap_row_c  = cyc;
             log_row;
             cyc = cyc + 1;
             @(posedge clk);
@@ -228,6 +256,26 @@ module tb_demo;
                 n = n + 1;
             end
             `CHECK(cap_ak_pop === 1'b1, "write receipt handshake")
+        end
+    endtask
+
+    // Wait for the receipt whose channel/status match the expected one.  This
+    // keeps scripted faulty-channel checks from observing receipts of earlier
+    // background stream traffic still draining through the ack FIFO.
+    task automatic wait_ack_match;
+        input [2:0] exp_addr;
+        input       exp_ok;
+        integer     n;
+        begin
+            n = 0;
+            while (!((cap_ak_pop === 1'b1) && (cap_aka === exp_addr) &&
+                      (cap_akok === exp_ok)) && (n < 256)) begin
+                tick;
+                n = n + 1;
+            end
+            `CHECK((cap_ak_pop === 1'b1) && (cap_aka === exp_addr) &&
+                   (cap_akok === exp_ok),
+                   "write receipt matches expected channel and status")
         end
     endtask
 
@@ -305,8 +353,10 @@ module tb_demo;
                    (cap_akl === 8'h11) && (cap_akh === 8'h22),
                    "same_addr 1a: ack accepted ch3 {hi=0x22,lo=0x11}")
             wait_read_rsp(16'h2211);
-            `CHECK(dut.u_ram.mem[3] === 16'h2211,
+            `CHECK(dut.u_ram.mem[3][15:0] === 16'h2211,
                    "same_addr 1a: RAM ch3 == 0x2211 (write-before-read)")
+            `CHECK(dut.u_ram.mem[3][16] === (^16'h2211),
+                   "same_addr 1a: RAM ch3 integrity parity valid")
 
             // 1b: same-cycle read + PARTIAL lower update on ch0 (only lo=5;
             //     retained hi=50 -> merged 5 <= 50).
@@ -327,7 +377,7 @@ module tb_demo;
                    (cap_akl === 8'h05) && (cap_akh === 8'h32),
                    "same_addr 1b: merged ch0 {hi=0x32,lo=0x05} accepted")
             wait_read_rsp(16'h3205);
-            `CHECK(dut.u_ram.mem[0] === 16'h3205,
+            `CHECK(dut.u_ram.mem[0][15:0] === 16'h3205,
                    "same_addr 1b: RAM ch0 == 0x3205")
 
             $display("PHASE same_addr end");
@@ -351,7 +401,7 @@ module tb_demo;
             `CHECK(cap_akok === 1'b0, "reject 2a: status rejected")
             `CHECK((cap_aka === 3'd1) && (cap_akl === 8'h14) && (cap_akh === 8'h50),
                    "reject 2a: receipt retains ch1 original {hi=0x50,lo=0x14}")
-            `CHECK(dut.u_ram.mem[1] === 16'h5014,
+            `CHECK(dut.u_ram.mem[1][15:0] === 16'h5014,
                    "reject 2a: RAM ch1 still 0x5014")
             send_read_req(3'd1);
             wait_read_rsp(16'h5014);
@@ -362,7 +412,7 @@ module tb_demo;
             `CHECK(cap_akok === 1'b0, "reject 2b: full invalid pair rejected")
             `CHECK((cap_aka === 3'd2) && (cap_akl === 8'h00) && (cap_akh === 8'h64),
                    "reject 2b: receipt retains ch2 original {hi=0x64,lo=0x00}")
-            `CHECK(dut.u_ram.mem[2] === 16'h6400,
+            `CHECK(dut.u_ram.mem[2][15:0] === 16'h6400,
                    "reject 2b: RAM ch2 still 0x6400")
             send_read_req(3'd2);
             wait_read_rsp(16'h6400);
@@ -395,8 +445,10 @@ module tb_demo;
             `CHECK((cap_akok === 1'b1) && (cap_aka === 3'd6) &&
                    (cap_akl === 8'h28) && (cap_akh === 8'h50),
                    "pause: ch6 merge {hi=0x50,lo=0x28} accepted while parked")
-            `CHECK(dut.u_ram.mem[6] === 16'h5028,
+            `CHECK(dut.u_ram.mem[6][15:0] === 16'h5028,
                    "pause: RAM ch6 written 0x5028 while read held")
+            `CHECK(dut.u_ram.mem[6][16] === (^16'h5028),
+                   "pause: RAM ch6 integrity parity recomputed")
 
             // Keep the parked response for 8 more cycles and check stability.
             hold = 0;
@@ -507,10 +559,207 @@ module tb_demo;
     endtask
 
     //--------------------------------------------------------------------------
+    // Scenario 6: background patrol.
+    //
+    //   * Calibrate all 8 channels through the maintenance FULL-pair interface
+    //     (the first legal pair per channel enrolls it in the patrol scan).
+    //   * Run exactly 128 consecutive cycles with ch0 read requests and ch1
+    //     full-pair updates both continuously valid and consumers always
+    //     ready ("随到随收"); count correctly delivered results on each side
+    //     (must be >= 10).
+    //   * At window cycle fcyc (0..31) backdoor-flip one bit (fbit 0..15) of
+    //     channel fch's stored threshold word.  The patrol parity check must
+    //     report fch within 96 cycles of the flip and no other channel may
+    //     ever alarm.
+    //   * The corrupted channel's single-sided update is rejected (no RAM
+    //     write, alarm stays); a legal full-pair rewrite is accepted, repairs
+    //     the word+parity and clears the sticky alarm.
+    //
+    // Parameters come from plusargs +PATROL_CH / +PATROL_BIT / +PATROL_CYC.
+    //--------------------------------------------------------------------------
+    task automatic scenario_patrol;
+        input integer fch;
+        input integer fbit;
+        input integer fcyc;
+        integer cal_lo [0:7];
+        integer cal_hi [0:7];
+        integer ch;
+        integer w;
+        integer aw;
+        integer n;
+        integer rd_ok;
+        integer rd_tot;
+        integer mt_ok;
+        integer mt_tot;
+        integer inj_row_c;
+        integer alarm_row_c;
+        integer latency;
+        integer exp_word;
+        integer flip_word;
+        integer recal_lo;
+        integer recal_hi;
+        begin
+            $display("PHASE patrol begin: fch=%0d fbit=%0d fcyc=%0d", fch, fbit, fcyc);
+            $display("PAT_CFG ch=%0d bit=%0d cyc=%0d", fch, fbit, fcyc);
+            rd_rready    = 1'b1;
+            mt_ack_ready = 1'b1;
+
+            // Preset legal calibration pairs (same table as thresholds.hex).
+            cal_lo[0]=10;  cal_hi[0]=50;
+            cal_lo[1]=20;  cal_hi[1]=80;
+            cal_lo[2]=0;   cal_hi[2]=100;
+            cal_lo[3]=15;  cal_hi[3]=15;
+            cal_lo[4]=30;  cal_hi[4]=90;
+            cal_lo[5]=5;   cal_hi[5]=25;
+            cal_lo[6]=40;  cal_hi[6]=60;
+            cal_lo[7]=70;  cal_hi[7]=200;
+
+            // ---- 8-channel calibration via legal full pairs ----------------
+            for (ch = 0; ch < 8; ch = ch + 1) begin
+                send_mt_req(ch[2:0], cal_lo[ch][7:0], cal_hi[ch][7:0],
+                            1'b1, 1'b1);
+                wait_ack;
+                `CHECK((cap_akok === 1'b1) && (cap_aka === ch[2:0]) &&
+                       (cap_akl === cal_lo[ch][7:0]) &&
+                       (cap_akh === cal_hi[ch][7:0]),
+                       "patrol calibrate: full pair accepted with echoed limits")
+                `CHECK(pat_enrolled[ch] === 1'b1,
+                       "patrol enroll: channel enrolled after first legal pair")
+            end
+            `CHECK(pat_enrolled === 8'hFF,
+                   "patrol enroll: all 8 channels enrolled")
+            $display("PAT_CALIBRATE_DONE enrolled=%0d row_c=%0d",
+                     pat_enrolled, cyc);
+
+            // ---- 128-cycle continuous ch0 read / ch1 update window ---------
+            rd_ok = 0; rd_tot = 0; mt_ok = 0; mt_tot = 0;
+            inj_row_c = -1; alarm_row_c = -1; latency = -1;
+            rd_valid = 1'b1; rd_addr = 3'd0;          // continuously read ch0
+            mt_valid = 1'b1; mt_addr = 3'd1;          // continuously update ch1
+            mt_we_lo = 1'b1; mt_we_hi = 1'b1;
+            $display("PAT_WINDOW begin_row=%0d cycles=128", cyc);
+
+            for (w = 0; w < 128; w = w + 1) begin
+                // Always-legal varying full pairs for ch1 (lo 10..29, hi 120..199).
+                mt_lo = 8'd10 + (w % 20);
+                mt_hi = 8'd120 + (w % 80);
+
+                if (w == fcyc) begin
+                    // Backdoor single-bit corruption of the stored threshold
+                    // word (bit fbit of the 16-bit {hi,lo} word; parity bit
+                    // at [16] is intentionally untouched).
+                    pat_inj_mark = 1'b1;
+                    inj_row_c    = cyc;
+                    dut.u_ram.mem[fch][fbit] = ~dut.u_ram.mem[fch][fbit];
+                    exp_word  = (cal_hi[fch] << 8) | cal_lo[fch];
+                    flip_word = exp_word ^ (16'h0001 << fbit);
+                    $display("PAT_FAULT_INJECT ch=%0d bit=%0d win_cycle=%0d row_c=%0d word_after=%04x",
+                             fch, fbit, fcyc, inj_row_c, flip_word);
+                end
+
+                tick;
+                pat_inj_mark = 1'b0;
+
+                if (cap_rd_pop === 1'b1) begin
+                    rd_tot = rd_tot + 1;
+                    if (cap_rdd === 16'h320A) rd_ok = rd_ok + 1;
+                end
+                if (cap_ak_pop === 1'b1) begin
+                    mt_tot = mt_tot + 1;
+                    if ((cap_akok === 1'b1) && (cap_aka === 3'd1))
+                        mt_ok = mt_ok + 1;
+                end
+                if ((alarm_row_c < 0) && (cap_palm[fch] === 1'b1)) begin
+                    alarm_row_c = cap_row_c;
+                    latency     = alarm_row_c - inj_row_c;
+                end
+            end
+            rd_valid = 1'b0; mt_valid = 1'b0;
+            mt_we_lo = 1'b0; mt_we_hi = 1'b0;
+            $display("PAT_WINDOW end_row=%0d rd_correct=%0d rd_delivered=%0d mt_accepted=%0d mt_delivered=%0d",
+                     cyc - 1, rd_ok, rd_tot, mt_ok, mt_tot);
+            `CHECK(rd_ok >= 10,
+                   "patrol stream: ch0 delivered >=10 correct reads in 128 cycles")
+            `CHECK(mt_ok >= 10,
+                   "patrol stream: ch1 delivered >=10 accepted updates in 128 cycles")
+
+            // ---- Wait for the patrol alarm if it has not appeared yet ------
+            aw = 0;
+            while ((cap_palm[fch] !== 1'b1) && (aw < 120)) begin
+                tick;
+                aw = aw + 1;
+                if ((alarm_row_c < 0) && (cap_palm[fch] === 1'b1)) begin
+                    alarm_row_c = cap_row_c;
+                    latency     = alarm_row_c - inj_row_c;
+                end
+            end
+            `CHECK(alarm_row_c >= 0, "patrol: faulty channel alarm reported")
+            `CHECK((latency >= 0) && (latency <= 96),
+                   "patrol: alarm within 96 cycles after bit flip")
+            $display("PAT_ALARM_RAISE ch=%0d row_c=%0d latency=%0d",
+                     fch, alarm_row_c, latency);
+            `CHECK(seen_palm === (8'd1 << fch),
+                   "patrol: only the injected channel ever raises an alarm")
+
+            // Fully settle the 128-cycle ch0/ch1 stream (command queue,
+            // response and receipt FIFOs) so the scripted faulty-channel
+            // transactions are the only ones still in flight.
+            drain;
+
+            // ---- Corrupted original: single-sided update MUST be rejected ---
+            exp_word  = (cal_hi[fch] << 8) | cal_lo[fch];
+            flip_word = exp_word ^ (16'h0001 << fbit);
+            send_mt_req(fch[2:0], 8'h55, 8'h00, 1'b1, 1'b0); // lower only
+            wait_ack_match(fch[2:0], 1'b0);
+            `CHECK((cap_akok === 1'b0) && (cap_aka === fch[2:0]),
+                   "patrol guard: single-sided update to corrupted ch rejected")
+            `CHECK((cap_akl === flip_word[7:0]) && (cap_akh === flip_word[15:8]),
+                   "patrol guard: reject receipt carries the corrupted original pair")
+            `CHECK(pat_alarm[fch] === 1'b1,
+                   "patrol: alarm persists after rejected single update")
+            `CHECK(dut.u_ram.mem[fch][15:0] === flip_word[15:0],
+                   "patrol guard: rejected single update leaves corrupted word in RAM")
+            $display("PAT_SINGLE_REJECT ch=%0d row_c=%0d akl=%02x akh=%02x ram=%04x",
+                     fch, cap_row_c, cap_akl, cap_akh,
+                     dut.u_ram.mem[fch][15:0]);
+
+            // ---- Legal full-pair recalibration repairs and clears alarm ----
+            recal_lo = 8'd20 + fch[7:0];   // 20..27
+            recal_hi = 8'd200 - fch[7:0];  // 193..200 (always lo <= hi)
+            send_mt_req(fch[2:0], recal_lo[7:0], recal_hi[7:0], 1'b1, 1'b1);
+            wait_ack_match(fch[2:0], 1'b1);
+            `CHECK((cap_akok === 1'b1) && (cap_aka === fch[2:0]) &&
+                   (cap_akl === recal_lo[7:0]) && (cap_akh === recal_hi[7:0]),
+                   "patrol recal: legal full pair accepted with echoed limits")
+            `CHECK(dut.u_ram.mem[fch][15:0] === {recal_hi[7:0], recal_lo[7:0]},
+                   "patrol recal: RAM holds the new legal pair")
+            `CHECK(dut.u_ram.mem[fch][16] ===
+                       (^ {recal_hi[7:0], recal_lo[7:0]}),
+                   "patrol recal: integrity parity recomputed")
+            $display("PAT_RECAL_ACCEPT ch=%0d row_c=%0d lo=%02x hi=%02x",
+                     fch, cap_row_c, recal_lo, recal_hi);
+
+            // Let the patrol make several more rounds; the repaired channel
+            // must stay quiet and no normal channel may ever alarm.
+            for (n = 0; n < 48; n = n + 1) tick;
+            `CHECK(pat_alarm[fch] === 1'b0,
+                   "patrol: alarm cleared by full-pair rewrite and stays clear")
+            `CHECK(seen_palm === (8'd1 << fch),
+                   "patrol: no false alarm on any normal channel after repair")
+            $display("PAT_FLOW_DONE ch=%0d seen_mask=%02x alarm_mask=%02x enrolled=%02x",
+                     fch, seen_palm, pat_alarm, pat_enrolled);
+            $display("PHASE patrol end");
+        end
+    endtask
+
+    //--------------------------------------------------------------------------
     // Main
     //--------------------------------------------------------------------------
     initial begin : main
         integer i;
+        integer pat_ch;
+        integer pat_bit;
+        integer pat_cyc;
         rst           = 1'b1;
         rd_valid      = 1'b0;
         rd_addr       = 3'd0;
@@ -538,8 +787,15 @@ module tb_demo;
 
         if (!$value$plusargs("SCEN=%d", scen_id))
             scen_id = 0;
-        $display("TB start: SCEN=%0d (0=full,1=same_addr,2=reject,3=pause,4=stream,5=stress)",
-                 scen_id);
+        // Patrol fault-injection parameters (only used by SCEN=6).
+        pat_ch  = 2;
+        pat_bit = 0;
+        pat_cyc = 10;
+        if (!$value$plusargs("PATROL_CH=%d", pat_ch))    pat_ch  = 2;
+        if (!$value$plusargs("PATROL_BIT=%d", pat_bit))  pat_bit = 0;
+        if (!$value$plusargs("PATROL_CYC=%d", pat_cyc))  pat_cyc = 10;
+        $display("TB start: SCEN=%0d (0=full,1=same_addr,2=reject,3=pause,4=stream,5=stress,6=patrol) patrol(ch=%0d,bit=%0d,cyc=%0d)",
+                 scen_id, pat_ch, pat_bit, pat_cyc);
 
         // Synchronous reset for 5 clock edges worth of cycles.
         for (i = 0; i < 4; i = i + 1) tick;
@@ -552,6 +808,7 @@ module tb_demo;
             3: scenario_pause;
             4: scenario_stream;
             5: scenario_stress;
+            6: scenario_patrol(pat_ch, pat_bit, pat_cyc);
             default: begin
                 scenario_same_addr;
                 scenario_reject;

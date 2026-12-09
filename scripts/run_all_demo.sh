@@ -3,7 +3,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FAIL=0
-for s in same_addr reject pause stream stress full; do
+for s in same_addr reject pause stream stress patrol full; do
   if "$ROOT/scripts/run_sim.sh" "$s" >/tmp/run_sim_$s.out 2>&1; then
     echo "=== $s: OK ==="
     grep -E 'TB_RESULT|TRACE_CHECK RESULT' "$ROOT/results/demo/$s/run.log" "$ROOT/results/demo/$s/check.txt" | sed 's/^/  /'
